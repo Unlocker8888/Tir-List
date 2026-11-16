@@ -1,0 +1,847 @@
+(function () {
+  'use strict';
+
+  const APP_KEY = 'tierlist_app_v1';
+  const OLD_SINGLE_KEY = 'tierlist_v1'; // previous single-list version, migrated on first load
+
+  const DEFAULT_TIERS = [
+    { id: 't-s', label: 'S', color: '#FF5C5C', collapsed: false },
+    { id: 't-a', label: 'A', color: '#FF9F43', collapsed: false },
+    { id: 't-b', label: 'B', color: '#FFD93D', collapsed: false },
+    { id: 't-c', label: 'C', color: '#6BCB77', collapsed: false },
+    { id: 't-d', label: 'D', color: '#4D96FF', collapsed: false },
+    { id: 't-f', label: 'F', color: '#9B9B9B', collapsed: false },
+  ];
+
+  const COLOR_CYCLE = ['#FF5C5C', '#FF9F43', '#FFD93D', '#6BCB77', '#4D96FF', '#9B9B9B', '#C084FC', '#4DD0E1'];
+
+  function genId() {
+    return (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now() + '-' + Math.random().toString(16).slice(2));
+  }
+
+  // ---------- storage layer: IndexedDB (large quota) with a localStorage
+  // mirror as a fallback for browsers/contexts where IndexedDB isn't
+  // available (notably: Firefox blocks IndexedDB entirely on file:// pages) ----------
+
+  const DB_NAME = 'tierlist_db';
+  const STORE_NAME = 'kv';
+  const RECORD_KEY = 'app_state';
+
+  function openDb() {
+    return new Promise((resolve) => {
+      try {
+        if (!window.indexedDB) { resolve(null); return; }
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => { req.result.createObjectStore(STORE_NAME); };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+  const dbPromise = openDb();
+
+  async function idbGet() {
+    const db = await dbPromise;
+    if (!db) return undefined;
+    return new Promise((resolve) => {
+      try {
+        const req = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).get(RECORD_KEY);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(undefined);
+      } catch (e) { resolve(undefined); }
+    });
+  }
+
+  async function idbSet(value) {
+    const db = await dbPromise;
+    if (!db) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put(value, RECORD_KEY);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (e) { resolve(false); }
+    });
+  }
+
+  function freshTiers() {
+    return DEFAULT_TIERS.map(t => ({ ...t }));
+  }
+
+  function makeList(name) {
+    return { id: genId(), name: name, tiers: freshTiers(), images: [] };
+  }
+
+  // ---------- app (multi-list) state ----------
+
+  let app;   // assigned once loadApp() resolves, see the init block at the bottom
+  let state; // reference into app.lists — mutate in place, never reassign
+
+  async function loadApp() {
+    // 1) IndexedDB first — much larger quota, this is the main store going forward
+    const fromIdb = await idbGet();
+    if (fromIdb && Array.isArray(fromIdb.lists) && fromIdb.lists.length && fromIdb.activeId) {
+      return fromIdb;
+    }
+
+    // 2) fall back to the localStorage mirror (also covers browsers/contexts
+    // where IndexedDB isn't available, e.g. Firefox on file:// pages)
+    try {
+      const raw = localStorage.getItem(APP_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.lists) && parsed.lists.length && parsed.activeId) {
+          return parsed;
+        }
+      }
+    } catch (e) { /* ignore corrupt state */ }
+
+    // 3) migrate from the earlier single-list version, if present
+    try {
+      const oldRaw = localStorage.getItem(OLD_SINGLE_KEY);
+      if (oldRaw) {
+        const oldState = JSON.parse(oldRaw);
+        if (oldState && Array.isArray(oldState.tiers) && Array.isArray(oldState.images)) {
+          const migrated = { id: genId(), name: 'Тир-лист 1', tiers: oldState.tiers, images: oldState.images };
+          localStorage.removeItem(OLD_SINGLE_KEY);
+          return { lists: [migrated], activeId: migrated.id };
+        }
+      }
+    } catch (e) { /* ignore corrupt state */ }
+
+    const first = makeList('Тир-лист 1');
+    return { lists: [first], activeId: first.id };
+  }
+
+  function getActiveList() {
+    return app.lists.find(l => l.id === app.activeId) || app.lists[0];
+  }
+
+  async function saveState() {
+    const okIdb = await idbSet(app);
+    let okLs = false;
+    try { localStorage.setItem(APP_KEY, JSON.stringify(app)); okLs = true; } catch (e) { /* likely quota — fine as long as IndexedDB took it */ }
+    if (!okIdb && !okLs) {
+      console.warn('Не удалось сохранить состояние ни в IndexedDB, ни в localStorage — вероятно, хранилище браузера недоступно или переполнено.');
+    }
+    return okIdb || okLs;
+  }
+
+  // ---------- dom refs ----------
+
+  const boardEl = document.getElementById('board');
+  const poolGridEl = document.getElementById('pool-grid');
+  const poolCountEl = document.getElementById('pool-count');
+  const fileInput = document.getElementById('file-input');
+  const currentListNameEl = document.getElementById('current-list-name');
+  const listsToggleBtn = document.getElementById('lists-toggle-btn');
+  const listsPanel = document.getElementById('lists-panel');
+  const listsItemsEl = document.getElementById('lists-items');
+  const newListBtn = document.getElementById('new-list-btn');
+
+  // ---------- rendering: board ----------
+
+  function render() {
+    currentListNameEl.value = state.name;
+
+    boardEl.innerHTML = '';
+    state.tiers.forEach(tier => boardEl.appendChild(buildTierEl(tier)));
+
+    poolGridEl.innerHTML = '';
+    const poolImages = state.images.filter(img => !img.tierId);
+    poolImages.forEach(img => poolGridEl.appendChild(buildCardEl(img)));
+    poolCountEl.textContent = poolImages.length;
+
+    renderListsPanel();
+    if (isListsPanelOpen()) {
+      listsPanel.style.maxHeight = listsPanel.scrollHeight + 'px';
+    }
+  }
+
+  function buildTierEl(tier) {
+    const wrap = document.createElement('div');
+    wrap.className = 'tier' + (tier.collapsed ? ' collapsed' : '');
+    wrap.dataset.tierId = tier.id;
+    wrap.style.setProperty('--tier-color', tier.color);
+
+    const header = document.createElement('div');
+    header.className = 'tier-header';
+    header.dataset.drop = 'tier';
+    header.dataset.tierId = tier.id;
+
+    const collapseBtn = document.createElement('button');
+    collapseBtn.className = 'collapse-btn';
+    collapseBtn.type = 'button';
+    collapseBtn.title = tier.collapsed ? 'Развернуть' : 'Свернуть';
+    collapseBtn.textContent = '▾';
+    collapseBtn.addEventListener('click', () => {
+      tier.collapsed = !tier.collapsed;
+      saveState();
+      render();
+    });
+
+    const grip = document.createElement('span');
+    grip.className = 'tier-grip';
+    grip.title = 'Перетащите, чтобы изменить порядок тиров';
+    grip.textContent = '⠿';
+    grip.draggable = true;
+    grip.addEventListener('dragstart', (e) => {
+      e.stopPropagation();
+      e.dataTransfer.setData('application/x-tier-id', tier.id);
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setDragImage(wrap, 16, 16);
+      wrap.classList.add('tier-dragging');
+    });
+    grip.addEventListener('dragend', () => wrap.classList.remove('tier-dragging'));
+
+    const label = document.createElement('input');
+    label.className = 'tier-label';
+    label.value = tier.label;
+    label.spellcheck = false;
+    label.addEventListener('change', () => {
+      tier.label = label.value.trim() || tier.label;
+      saveState();
+    });
+
+    const color = document.createElement('input');
+    color.className = 'tier-color';
+    color.type = 'color';
+    color.value = tier.color;
+    color.title = 'Цвет тира';
+    color.addEventListener('input', () => {
+      tier.color = color.value;
+      wrap.style.setProperty('--tier-color', tier.color);
+      saveState();
+    });
+
+    const count = document.createElement('span');
+    count.className = 'tier-count';
+    const n = state.images.filter(i => i.tierId === tier.id).length;
+    count.textContent = n;
+
+    const spacer = document.createElement('div');
+    spacer.className = 'tier-spacer';
+
+    const removeBtn = document.createElement('button');
+    removeBtn.className = 'tier-remove';
+    removeBtn.type = 'button';
+    removeBtn.title = 'Удалить тир (фото вернутся в пул)';
+    removeBtn.textContent = '✕';
+    removeBtn.addEventListener('click', () => {
+      if (!confirm('Удалить тир "' + tier.label + '"? Фото из него вернутся в пул.')) return;
+      state.images.forEach(img => { if (img.tierId === tier.id) img.tierId = null; });
+      state.tiers = state.tiers.filter(t => t.id !== tier.id);
+      saveState();
+      render();
+    });
+
+    header.append(grip, collapseBtn, label, color, count, spacer, removeBtn);
+
+    const body = document.createElement('div');
+    body.className = 'tier-body';
+    body.dataset.drop = 'tier';
+    body.dataset.tierId = tier.id;
+    state.images.filter(i => i.tierId === tier.id).forEach(img => body.appendChild(buildCardEl(img)));
+
+    attachDropZone(header, tier.id);
+    attachDropZone(body, tier.id);
+
+    wrap.append(header, body);
+    return wrap;
+  }
+
+  function buildCardEl(img) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.draggable = true;
+    card.dataset.imageId = img.id;
+
+    const el = document.createElement('img');
+    el.src = img.dataUrl;
+    el.alt = img.name || '';
+    el.loading = 'lazy';
+
+    const removeBtn = document.createElement('button');
+    removeBtn.className = 'card-remove';
+    removeBtn.type = 'button';
+    removeBtn.title = 'Удалить фото';
+    removeBtn.textContent = '✕';
+    removeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.images = state.images.filter(i => i.id !== img.id);
+      saveState();
+      render();
+    });
+
+    card.addEventListener('dragstart', (e) => {
+      e.dataTransfer.setData('text/plain', img.id);
+      e.dataTransfer.effectAllowed = 'move';
+      requestAnimationFrame(() => card.classList.add('dragging'));
+    });
+    card.addEventListener('dragend', () => card.classList.remove('dragging'));
+
+    // precise drop target: hovering the left/right half of a card
+    // inserts the dragged photo before/after it, instead of just
+    // dropping it at the end of the tier
+    card.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer.types.includes('text/plain')) return; // tier-reorder drags fall through to the container
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = 'move';
+      const rect = card.getBoundingClientRect();
+      const before = (e.clientX - rect.left) < rect.width / 2;
+      card.classList.toggle('drop-before', before);
+      card.classList.toggle('drop-after', !before);
+    });
+    card.addEventListener('dragleave', () => {
+      card.classList.remove('drop-before', 'drop-after');
+    });
+    card.addEventListener('drop', (e) => {
+      if (!e.dataTransfer.types.includes('text/plain')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      card.classList.remove('drop-before', 'drop-after');
+      const draggedId = e.dataTransfer.getData('text/plain');
+      if (!draggedId || draggedId === img.id) return;
+      const rect = card.getBoundingClientRect();
+      const insertAfter = (e.clientX - rect.left) >= rect.width / 2;
+      reorderImage(draggedId, img.id, insertAfter);
+    });
+
+    card.append(el, removeBtn);
+    return card;
+  }
+
+  function reorderImage(draggedId, targetId, insertAfter) {
+    const fromIdx = state.images.findIndex(i => i.id === draggedId);
+    if (fromIdx === -1) return;
+    const [draggedImg] = state.images.splice(fromIdx, 1);
+
+    const toIdx = state.images.findIndex(i => i.id === targetId);
+    if (toIdx === -1) {
+      state.images.push(draggedImg);
+    } else {
+      const targetImg = state.images[toIdx];
+      draggedImg.tierId = targetImg.tierId; // adopt the tier (or pool) of the drop target
+      state.images.splice(insertAfter ? toIdx + 1 : toIdx, 0, draggedImg);
+    }
+    saveState();
+    render();
+  }
+
+  // ---------- drag & drop targets (tiers + pool) ----------
+
+  function attachDropZone(el, tierId /* null for pool */) {
+    el.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      el.classList.add('drag-over');
+    });
+    el.addEventListener('dragleave', () => el.classList.remove('drag-over'));
+    el.addEventListener('drop', (e) => {
+      e.preventDefault();
+      el.classList.remove('drag-over');
+
+      // dragging a whole tier by its grip — reorder tiers, not images
+      const draggedTierId = e.dataTransfer.getData('application/x-tier-id');
+      if (draggedTierId) {
+        if (tierId && draggedTierId !== tierId) reorderTier(draggedTierId, tierId);
+        return;
+      }
+
+      // files dragged straight from the OS/file explorer
+      if (e.dataTransfer.files && e.dataTransfer.files.length) {
+        loadFiles(e.dataTransfer.files, tierId);
+        return;
+      }
+
+      // a card's own dragover/drop handler already dealt with this
+      // (precise position within the tier); this only fires when the
+      // photo was dropped on empty space, so append it at the end
+      const imageId = e.dataTransfer.getData('text/plain');
+      const img = state.images.find(i => i.id === imageId);
+      if (!img) return;
+      img.tierId = tierId;
+      saveState();
+      render();
+    });
+  }
+
+  function reorderTier(sourceId, targetId) {
+    const fromIdx = state.tiers.findIndex(t => t.id === sourceId);
+    const toIdx = state.tiers.findIndex(t => t.id === targetId);
+    if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+    const [moved] = state.tiers.splice(fromIdx, 1);
+    state.tiers.splice(toIdx, 0, moved);
+    saveState();
+    render();
+  }
+
+  attachDropZone(poolGridEl, null);
+
+  // safety net: stop the browser from navigating away if a file is
+  // dropped outside a recognized drop zone
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => e.preventDefault());
+
+  // ---------- file loading ----------
+
+  function loadFiles(fileList, tierId) {
+    const files = Array.from(fileList).filter(f => f.type.startsWith('image/'));
+    if (!files.length) return;
+
+    Promise.all(files.map(readFileAsDataUrl)).then(results => {
+      results.forEach((dataUrl, idx) => {
+        state.images.push({ id: genId(), dataUrl, name: files[idx].name, tierId: tierId || null });
+      });
+      saveState();
+      render();
+    });
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  }
+
+  fileInput.addEventListener('change', () => {
+    loadFiles(fileInput.files, null);
+    fileInput.value = '';
+  });
+
+  // ---------- wallpaper ----------
+
+  const wallpaperInput = document.getElementById('wallpaper-input');
+  const wallpaperResetBtn = document.getElementById('wallpaper-reset-btn');
+
+  function applyWallpaper(dataUrl) {
+    if (dataUrl) {
+      document.body.style.backgroundImage = 'url("' + dataUrl + '")';
+      document.body.classList.add('has-wallpaper');
+      wallpaperResetBtn.hidden = false;
+    } else {
+      document.body.style.backgroundImage = '';
+      document.body.classList.remove('has-wallpaper');
+      wallpaperResetBtn.hidden = true;
+    }
+  }
+
+  // downscale to a sane max size before storing — a full-resolution photo
+  // straight from a phone can be several MB, and localStorage has a fairly
+  // small quota, so this keeps wallpapers from eating the space your tier
+  // lists need
+  function loadImageAsResizedDataUrl(file, maxDim, quality) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            if (width >= height) { height = Math.round(height * (maxDim / width)); width = maxDim; }
+            else { width = Math.round(width * (maxDim / height)); height = maxDim; }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          canvas.getContext('2d').drawImage(img, 0, 0, width, height);
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        };
+        img.onerror = reject;
+        img.src = reader.result;
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  }
+
+  wallpaperInput.addEventListener('change', () => {
+    const file = wallpaperInput.files[0];
+    wallpaperInput.value = '';
+    if (!file || !file.type.startsWith('image/')) return;
+
+    loadImageAsResizedDataUrl(file, 1920, 0.82).then(async dataUrl => {
+      const previous = app.wallpaper;
+      app.wallpaper = dataUrl;
+      const ok = await saveState();
+      if (ok) {
+        applyWallpaper(dataUrl);
+      } else {
+        app.wallpaper = previous;
+        alert('Не удалось сохранить обои — вероятно, фото слишком большое для локального хранилища браузера. Попробуйте другое изображение.');
+      }
+    }).catch(() => alert('Не удалось загрузить это изображение.'));
+  });
+
+  wallpaperResetBtn.addEventListener('click', () => {
+    app.wallpaper = null;
+    saveState();
+    applyWallpaper(null);
+  });
+
+  // ---------- toolbar actions ----------
+
+  document.getElementById('add-tier-btn').addEventListener('click', () => {
+    const label = prompt('Название нового тира:', '');
+    if (label === null) return;
+    const color = COLOR_CYCLE[state.tiers.length % COLOR_CYCLE.length];
+    state.tiers.push({ id: genId(), label: label.trim() || 'Новый тир', color, collapsed: false });
+    saveState();
+    render();
+  });
+
+  document.getElementById('collapse-all-btn').addEventListener('click', (e) => {
+    const shouldCollapse = !state.tiers.every(t => t.collapsed);
+    state.tiers.forEach(t => t.collapsed = shouldCollapse);
+    e.target.textContent = shouldCollapse ? 'Развернуть всё' : 'Свернуть всё';
+    saveState();
+    render();
+  });
+
+  document.getElementById('reset-btn').addEventListener('click', () => {
+    if (!confirm('Удалить все фото и тиры в текущем тир-листе "' + state.name + '" и начать заново со стандартными тирами?')) return;
+    state.tiers = freshTiers();
+    state.images = [];
+    saveState();
+    render();
+  });
+
+  document.getElementById('export-btn').addEventListener('click', () => {
+    const btn = document.getElementById('export-btn');
+    const original = btn.textContent;
+    btn.textContent = 'Сохраняю…';
+    btn.disabled = true;
+
+    const node = buildExportCard(state);
+    // rendered off-screen (not display:none — html2canvas needs real layout)
+    // but tucked behind everything else so nothing flashes on screen
+    node.style.position = 'fixed';
+    node.style.top = '0';
+    node.style.left = '0';
+    node.style.zIndex = '-9999';
+    node.style.pointerEvents = 'none';
+    document.body.appendChild(node);
+
+    requestAnimationFrame(() => {
+      html2canvas(node, { backgroundColor: '#15161A', scale: 2, windowWidth: 1400 }).then(canvas => {
+        const link = document.createElement('a');
+        link.download = (state.name || 'tier-list').replace(/[\\/:*?"<>|]/g, '_') + '.png';
+        link.href = canvas.toDataURL('image/png');
+        link.click();
+      }).catch(err => {
+        console.error(err);
+        alert('Не удалось сохранить изображение.');
+      }).finally(() => {
+        document.body.removeChild(node);
+        btn.textContent = original;
+        btn.disabled = false;
+      });
+    });
+  });
+
+  // builds a clean, share-ready version of the tier list: title + date,
+  // tiers always fully expanded (ignores collapsed state), only the color
+  // badge and photos — no edit inputs, remove buttons or drag handles.
+  // The unsorted pool is left out on purpose, this is a snapshot of the
+  // finished ranking.
+  function buildExportCard(list) {
+    // fixed geometry (must match the .export-* CSS)
+    const GRID_WIDTH = 1080;  // usable width for photos: root inner width - label block - paddings
+    const GAP = 2;
+    const MIN_COLS = 4;
+    const MAX_COLS = 7;
+
+    // pick the number of columns so the fullest tier fits on one line when
+    // possible (bigger photos for small lists), but never more than MAX_COLS
+    const counts = list.tiers.map(t => list.images.filter(i => i.tierId === t.id).length);
+    const maxCount = Math.max(0, ...counts);
+    const cols = Math.min(MAX_COLS, Math.max(MIN_COLS, maxCount));
+    const size = Math.floor((GRID_WIDTH - GAP * (cols - 1)) / cols);
+
+    const root = document.createElement('div');
+    root.className = 'export-root';
+
+    const header = document.createElement('div');
+    header.className = 'export-header';
+
+    const title = document.createElement('h2');
+    title.className = 'export-title';
+    title.textContent = list.name;
+
+    const brand = document.createElement('div');
+    brand.className = 'export-brand';
+    const brandMark = document.createElement('span');
+    brandMark.className = 'export-brand-mark';
+    brandMark.textContent = 'TL';
+    const brandName = document.createElement('span');
+    brandName.className = 'export-brand-name';
+    brandName.textContent = 'Тир-лист';
+    brand.append(brandMark, brandName);
+
+    header.append(title, brand);
+    root.appendChild(header);
+
+    const tiersWrap = document.createElement('div');
+    tiersWrap.className = 'export-tiers';
+
+    list.tiers.forEach(tier => {
+      const row = document.createElement('div');
+      row.className = 'export-tier-row';
+
+      const badge = document.createElement('div');
+      badge.className = 'export-tier-badge';
+      badge.style.background = tier.color;
+      badge.style.color = '#000000'; // always black, regardless of tier color
+      badge.textContent = tier.label;
+      // big letter for short labels, smaller for longer names
+      const len = (tier.label || '').length;
+      badge.style.fontSize = (len <= 2 ? 72 : len <= 5 ? 44 : len <= 10 ? 28 : 22) + 'px';
+
+      const grid = document.createElement('div');
+      grid.className = 'export-tier-grid';
+      const imgs = list.images.filter(i => i.tierId === tier.id);
+      if (!imgs.length) {
+        const empty = document.createElement('span');
+        empty.className = 'export-tier-empty';
+        empty.textContent = 'пусто';
+        grid.appendChild(empty);
+      } else {
+        imgs.forEach(img => {
+          const el = document.createElement('img');
+          el.src = img.dataUrl;
+          el.className = 'export-card';
+          el.style.width = size + 'px';
+          el.style.height = size + 'px';
+          grid.appendChild(el);
+        });
+      }
+
+      row.append(badge, grid);
+      tiersWrap.appendChild(row);
+    });
+
+    root.appendChild(tiersWrap);
+
+    const footer = document.createElement('div');
+    footer.className = 'export-footer';
+    footer.textContent = 'Тир-лист · ' + new Date().toLocaleDateString('ru-RU');
+    root.appendChild(footer);
+
+    return root;
+  }
+
+
+  // ---------- current list name ----------
+
+  currentListNameEl.addEventListener('change', () => {
+    state.name = currentListNameEl.value.trim() || state.name;
+    currentListNameEl.value = state.name;
+    saveState();
+    renderListsPanel();
+  });
+
+  // ---------- lists panel (save / switch / duplicate / delete) ----------
+
+  function renderListsPanel() {
+    listsItemsEl.innerHTML = '';
+    app.lists.forEach(list => {
+      const item = document.createElement('div');
+      item.className = 'list-item' + (list.id === app.activeId ? ' active' : '');
+
+      const name = document.createElement('span');
+      name.className = 'list-item-name';
+      name.textContent = list.name;
+
+      const count = document.createElement('span');
+      count.className = 'list-item-count';
+      count.textContent = list.images.length;
+
+      const actions = document.createElement('div');
+      actions.className = 'list-item-actions';
+
+      const dupBtn = document.createElement('button');
+      dupBtn.className = 'list-item-btn';
+      dupBtn.type = 'button';
+      dupBtn.title = 'Дублировать';
+      dupBtn.textContent = '⧉';
+      dupBtn.addEventListener('click', (e) => { e.stopPropagation(); duplicateList(list.id); });
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'list-item-btn danger';
+      delBtn.type = 'button';
+      delBtn.title = 'Удалить';
+      delBtn.textContent = '✕';
+      delBtn.addEventListener('click', (e) => { e.stopPropagation(); deleteList(list.id); });
+
+      actions.append(dupBtn, delBtn);
+      item.append(name, count, actions);
+
+      item.addEventListener('click', () => switchList(list.id));
+
+      listsItemsEl.appendChild(item);
+    });
+  }
+
+  function switchList(id) {
+    if (id === app.activeId) { closeListsPanel(); return; }
+    app.activeId = id;
+    state = getActiveList();
+    saveState();
+    render();
+    closeListsPanel();
+  }
+
+  function duplicateList(id) {
+    const original = app.lists.find(l => l.id === id);
+    if (!original) return;
+    const copy = JSON.parse(JSON.stringify(original));
+    copy.id = genId();
+    copy.name = original.name + ' (копия)';
+    // give images fresh ids so the two lists don't share references
+    copy.images.forEach(img => { img.id = genId(); });
+    const idx = app.lists.findIndex(l => l.id === id);
+    app.lists.splice(idx + 1, 0, copy);
+    app.activeId = copy.id;
+    state = getActiveList();
+    saveState();
+    render();
+  }
+
+  function deleteList(id) {
+    if (app.lists.length <= 1) {
+      alert('Это единственный тир-лист — удалить его нельзя. Можно очистить его через «Очистить всё».');
+      return;
+    }
+    const list = app.lists.find(l => l.id === id);
+    if (!list) return;
+    if (!confirm('Удалить тир-лист "' + list.name + '" вместе со всеми фото? Это необратимо.')) return;
+
+    app.lists = app.lists.filter(l => l.id !== id);
+    if (app.activeId === id) {
+      app.activeId = app.lists[0].id;
+      state = getActiveList();
+    }
+    saveState();
+    render();
+  }
+
+  newListBtn.addEventListener('click', () => {
+    const name = prompt('Название нового тир-листа:', 'Тир-лист ' + (app.lists.length + 1));
+    if (name === null) return;
+    const list = makeList(name.trim() || ('Тир-лист ' + (app.lists.length + 1)));
+    app.lists.push(list);
+    app.activeId = list.id;
+    state = getActiveList();
+    saveState();
+    render();
+    closeListsPanel();
+  });
+
+  // ---------- backup: export / import all tier lists as a JSON file ----------
+  // localStorage is tied to this exact file's location in the browser, so it
+  // won't follow the files if they're moved to a new folder or opened in a
+  // different browser — export/import makes the data portable.
+
+  document.getElementById('export-all-btn').addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(app, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const stamp = new Date().toISOString().slice(0, 10);
+    link.download = 'tier-listy-backup-' + stamp + '.json';
+    link.href = url;
+    link.click();
+    URL.revokeObjectURL(url);
+  });
+
+  document.getElementById('import-all-input').addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      let imported;
+      try {
+        imported = JSON.parse(reader.result);
+      } catch (err) {
+        alert('Не удалось прочитать файл — это не корректный JSON.');
+        return;
+      }
+      if (!imported || !Array.isArray(imported.lists) || !imported.lists.length) {
+        alert('Файл не похож на резервную копию тир-листов.');
+        return;
+      }
+
+      // give every imported list/image a fresh id so it never collides
+      // with what's already here — imported lists are added alongside
+      // the current ones, nothing existing gets overwritten
+      const importedLists = imported.lists.map(list => {
+        const newList = JSON.parse(JSON.stringify(list));
+        newList.id = genId();
+        newList.images.forEach(img => { img.id = genId(); });
+        return newList;
+      });
+
+      app.lists.push(...importedLists);
+      app.activeId = importedLists[0].id;
+      state = getActiveList();
+      saveState();
+      render();
+
+      alert('Импортировано тир-листов: ' + importedLists.length + '. Они добавлены к уже существующим.');
+    };
+    reader.onerror = () => alert('Не удалось прочитать файл.');
+    reader.readAsText(file);
+  });
+
+  function isListsPanelOpen() {
+    return listsPanel.classList.contains('open');
+  }
+
+  function openListsPanel() {
+    renderListsPanel(); // build content first so scrollHeight is accurate
+    listsPanel.classList.add('open');
+    listsToggleBtn.classList.add('open');
+    listsPanel.style.maxHeight = listsPanel.scrollHeight + '600px';
+  }
+
+  function closeListsPanel() {
+    // if it's already at height 0 there's nothing to animate
+    if (!isListsPanelOpen()) { listsPanel.style.maxHeight = '0px'; return; }
+    listsPanel.classList.remove('open');
+    listsToggleBtn.classList.remove('open');
+    listsPanel.style.maxHeight = '0px';
+  }
+
+  listsToggleBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (isListsPanelOpen()) closeListsPanel(); else openListsPanel();
+  });
+  document.addEventListener('click', (e) => {
+    if (isListsPanelOpen() && !listsPanel.contains(e.target) && e.target !== listsToggleBtn && !listsToggleBtn.contains(e.target)) {
+      closeListsPanel();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeListsPanel();
+  });
+
+  // ---------- init ----------
+
+  (async function init() {
+    app = await loadApp();
+    state = getActiveList();
+    // make sure whatever we just loaded (possibly from the old
+    // localStorage-only version) is durably written into IndexedDB too
+    await saveState();
+    applyWallpaper(app.wallpaper || null);
+    render();
+  })();
+})();

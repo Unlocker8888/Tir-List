@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Тир-лист</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">TL</span>
+      <h1>Тир-лист</h1>
+    </div>
+    <div class="actions">
+      <label class="btn btn-accent" for="file-input">+ Добавить фото</label>
+      <input id="file-input" type="file" accept="image/*" multiple hidden>
+      <button id="add-tier-btn" class="btn">+ Тир</button>
+      <button id="collapse-all-btn" class="btn">Свернуть всё</button>
+      <button id="export-btn" class="btn">📷 Сохранить фото</button>
+      <label class="btn" for="wallpaper-input">🖼 Обои</label>
+      <input id="wallpaper-input" type="file" accept="image/*" hidden>
+      <button id="wallpaper-reset-btn" class="btn btn-ghost" type="button" hidden>Сбросить обои</button>
+      <button id="reset-btn" class="btn btn-ghost">Очистить всё</button>
+    </div>
+  </header>
+
+  <div class="list-row">
+    <button id="lists-toggle-btn" class="btn" type="button">
+      <span class="folder-icon" aria-hidden="true">&#9776;</span> Мои тир-листы
+      <span class="chevron" aria-hidden="true">▾</span>
+    </button>
+    <input id="current-list-name" class="current-list-name" spellcheck="false" title="Название текущего тир-листа">
+  </div>
+
+  <div class="lists-panel" id="lists-panel">
+    <div class="lists-panel-header">
+      <span>Мои тир-листы</span>
+      <div class="lists-panel-header-actions">
+        <button id="export-all-btn" class="btn-small" type="button" title="Сохранить все тир-листы в файл-резерв">⭳ Резервная копия</button>
+        <label class="btn-small" for="import-all-input" title="Загрузить тир-листы из файла-резерва">⭱ Импорт</label>
+        <input id="import-all-input" type="file" accept="application/json" hidden>
+        <button id="new-list-btn" class="btn-small btn-accent" type="button">+ Новый</button>
+      </div>
+    </div>
+    <p class="lists-panel-hint">Совет: делайте резервную копию время от времени — тир-листы хранятся в этом браузере и привязаны к точному пути файла, так что при переносе в другую папку или браузер они не подхватятся сами.</p>
+    <div class="lists-items" id="lists-items"></div>
+  </div>
+  
+  
+  <main id="board" class="board"></main>
+
+  <section class="pool" id="pool-section">
+    <div class="pool-header">
+      <h2>Нераспределённые фото</h2>
+      <span class="pool-count" id="pool-count">0</span>
+    </div>
+    <div class="pool-grid" id="pool-grid" data-drop="pool" data-tier-id=""></div>
+  </section>
+
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="script.js"></script>
+</body>
+</html>
