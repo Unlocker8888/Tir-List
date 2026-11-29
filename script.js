@@ -204,6 +204,7 @@
     grip.textContent = '⠿';
     grip.draggable = true;
     grip.addEventListener('dragstart', (e) => {
+      if (touchDrag) { e.preventDefault(); return; }
       e.stopPropagation();
       e.dataTransfer.setData('application/x-tier-id', tier.id);
       e.dataTransfer.effectAllowed = 'move';
@@ -292,6 +293,7 @@
     });
 
     card.addEventListener('dragstart', (e) => {
+      if (touchDrag) { e.preventDefault(); return; }
       e.dataTransfer.setData('text/plain', img.id);
       e.dataTransfer.effectAllowed = 'move';
       requestAnimationFrame(() => card.classList.add('dragging'));
@@ -882,6 +884,177 @@
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeListsPanel();
+  });
+
+  // ---------- touch drag & drop (phones / tablets) ----------
+  // The browser's built-in drag-and-drop doesn't start from a finger on most
+  // mobile browsers, so on touch screens we run our own: press and hold a photo
+  // for a moment (or touch a tier's ⠿ handle) and drag it; a copy follows the
+  // finger and the page scrolls when you get near the top/bottom edge.
+
+  let touchDrag = null;     // active drag: { kind, id, ghost, sourceEl, x, y, raf }
+  let touchPending = null;  // press that may turn into a drag after a short hold
+  const LONG_PRESS_MS = 250;
+
+  function moveImageToTier(imageId, tierId) {
+    const img = state.images.find(i => i.id === imageId);
+    if (!img) return;
+    img.tierId = tierId || null;
+    saveState();
+    render();
+  }
+
+  function clearDropMarks() {
+    document.querySelectorAll('.drag-over, .drop-before, .drop-after, .tier-drop-target')
+      .forEach(el => el.classList.remove('drag-over', 'drop-before', 'drop-after', 'tier-drop-target'));
+  }
+
+  function cancelPendingTouch() {
+    if (touchPending) { clearTimeout(touchPending.timer); touchPending = null; }
+  }
+
+  function resolveTouchTarget(d, x, y) {
+    const under = document.elementFromPoint(x, y);
+    if (!under) return null;
+    if (d.kind === 'tier') {
+      const tierEl = under.closest('.tier');
+      return tierEl ? { type: 'tier', tierEl, tierId: tierEl.dataset.tierId } : null;
+    }
+    const card = under.closest('.card');
+    if (card && card.dataset.imageId !== d.id) {
+      const r = card.getBoundingClientRect();
+      return { type: 'card', card, after: x >= r.left + r.width / 2 };
+    }
+    const zone = under.closest('[data-drop]');
+    return zone ? { type: 'zone', zone, tierId: zone.dataset.tierId || null } : null;
+  }
+
+  function markTouchTarget(target) {
+    clearDropMarks();
+    if (!target) return;
+    if (target.type === 'card') target.card.classList.add(target.after ? 'drop-after' : 'drop-before');
+    else if (target.type === 'zone') target.zone.classList.add('drag-over');
+    else if (target.type === 'tier') {
+      const header = target.tierEl.querySelector('.tier-header');
+      if (header) header.classList.add('tier-drop-target');
+    }
+  }
+
+  function placeGhost(d) {
+    const dx = d.kind === 'image' ? d.w / 2 : 24;
+    const dy = d.kind === 'image' ? d.h * 1.1 : d.h * 1.6; // sit above the finger so it stays visible
+    d.ghost.style.transform = 'translate(' + (d.x - dx) + 'px,' + (d.y - dy) + 'px)';
+  }
+
+  function touchLoop() {
+    if (!touchDrag) return;
+    const edge = 90, speed = 16, H = window.innerHeight;
+    if (touchDrag.y < edge) window.scrollBy(0, -Math.ceil(speed * (edge - touchDrag.y) / edge));
+    else if (touchDrag.y > H - edge) window.scrollBy(0, Math.ceil(speed * (touchDrag.y - (H - edge)) / edge));
+    markTouchTarget(resolveTouchTarget(touchDrag, touchDrag.x, touchDrag.y));
+    touchDrag.raf = requestAnimationFrame(touchLoop);
+  }
+
+  function startTouchDrag(kind, id, sourceEl, x, y) {
+    const ghost = document.createElement('div');
+    ghost.className = 'touch-ghost' + (kind === 'tier' ? ' touch-ghost-tier' : '');
+    if (kind === 'image') {
+      const r = sourceEl.getBoundingClientRect();
+      ghost.style.width = r.width + 'px';
+      ghost.style.height = r.height + 'px';
+      const im = sourceEl.querySelector('img');
+      if (im) ghost.appendChild(im.cloneNode());
+      sourceEl.classList.add('dragging');
+    } else {
+      const tier = state.tiers.find(t => t.id === id);
+      ghost.textContent = '⇅ ' + (tier ? tier.label : '');
+      ghost.style.background = tier ? tier.color : '#888';
+      sourceEl.classList.add('tier-dragging');
+    }
+    document.body.appendChild(ghost);
+    const gr = ghost.getBoundingClientRect();
+    touchDrag = { kind, id, ghost, sourceEl, x, y, w: gr.width, h: gr.height, raf: 0 };
+    document.body.classList.add('touch-dragging');
+    placeGhost(touchDrag);
+    if (kind === 'image' && navigator.vibrate) navigator.vibrate(15);
+    touchDrag.raf = requestAnimationFrame(touchLoop);
+  }
+
+  function endTouchDrag(commit) {
+    const d = touchDrag;
+    if (!d) return;
+    const target = commit ? resolveTouchTarget(d, d.x, d.y) : null;
+    touchDrag = null;
+    cancelAnimationFrame(d.raf);
+    d.ghost.remove();
+    d.sourceEl.classList.remove('dragging', 'tier-dragging');
+    document.body.classList.remove('touch-dragging');
+    clearDropMarks();
+    if (!target) return;
+
+    if (d.kind === 'image') {
+      if (target.type === 'card') reorderImage(d.id, target.card.dataset.imageId, target.after);
+      else if (target.type === 'zone') moveImageToTier(d.id, target.tierId);
+    } else if (target.type === 'tier' && target.tierId !== d.id) {
+      reorderTier(d.id, target.tierId);
+    }
+  }
+
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1 || touchDrag) return;
+    const t = e.touches[0];
+    const grip = e.target.closest('.tier-grip');
+    const card = grip ? null : e.target.closest('.card');
+    if (!grip && !card) return;
+    if (card && e.target.closest('.card-remove')) return;
+    cancelPendingTouch();
+
+    if (grip) { // dedicated handle: start right away
+      const tierEl = grip.closest('.tier');
+      startTouchDrag('tier', tierEl.dataset.tierId, tierEl, t.clientX, t.clientY);
+      return;
+    }
+    // photos: only after a short hold, so normal swipes still scroll the page
+    touchPending = {
+      startX: t.clientX, startY: t.clientY, lastX: t.clientX, lastY: t.clientY,
+      timer: setTimeout(() => {
+        const p = touchPending;
+        touchPending = null;
+        if (p) startTouchDrag('image', card.dataset.imageId, card, p.lastX, p.lastY);
+      }, LONG_PRESS_MS),
+    };
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    const t = e.touches[0];
+    if (!t) return;
+    if (touchDrag) {
+      e.preventDefault(); // keep the page from scrolling while dragging
+      touchDrag.x = t.clientX;
+      touchDrag.y = t.clientY;
+      placeGhost(touchDrag);
+      return;
+    }
+    if (touchPending) {
+      touchPending.lastX = t.clientX;
+      touchPending.lastY = t.clientY;
+      if (Math.hypot(t.clientX - touchPending.startX, t.clientY - touchPending.startY) > 10) cancelPendingTouch();
+    }
+  }, { passive: false });
+
+  function onTouchEnd(e) {
+    cancelPendingTouch();
+    if (touchDrag) {
+      if (e.cancelable) e.preventDefault();
+      endTouchDrag(e.type === 'touchend');
+    }
+  }
+  document.addEventListener('touchend', onTouchEnd, { passive: false });
+  document.addEventListener('touchcancel', onTouchEnd, { passive: false });
+
+  // no "save image / copy" menu popping up on a long press while dragging
+  document.addEventListener('contextmenu', (e) => {
+    if (touchDrag || touchPending) e.preventDefault();
   });
 
   // ---------- cloud sync (Supabase) ----------
