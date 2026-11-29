@@ -36,6 +36,10 @@
       <span class="chevron" aria-hidden="true">▾</span>
     </button>
     <input id="current-list-name" class="current-list-name" spellcheck="false" title="Название текущего тир-листа">
+    <div class="sync-box">
+      <button id="sync-status" class="sync-chip off" type="button" title="Состояние синхронизации (клик — синхронизировать)">☁ Облако…</button>
+      <button id="logout-btn" class="btn btn-ghost" type="button" hidden>Выйти</button>
+    </div>
   </div>
 
   <div class="lists-panel" id="lists-panel">
@@ -65,7 +69,20 @@
 
 </div>
 
+<div class="auth-overlay" id="auth-overlay" hidden>
+  <form class="auth-card" id="auth-form">
+    <h2>Вход</h2>
+    <p>Войдите, чтобы тир-листы синхронизировались между телефоном и компьютером.</p>
+    <input id="auth-email" type="email" autocomplete="username" placeholder="E-mail" required>
+    <input id="auth-password" type="password" autocomplete="current-password" placeholder="Пароль" required>
+    <div class="auth-error" id="auth-error" role="alert"></div>
+    <button id="auth-submit" class="btn btn-accent" type="submit">Войти</button>
+    <button id="auth-skip" class="btn btn-ghost" type="button">Пропустить (работать только на этом устройстве)</button>
+  </form>
+</div>
+
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script src="script.js"></script>
 </body>
 </html>

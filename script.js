@@ -120,7 +120,8 @@
     return app.lists.find(l => l.id === app.activeId) || app.lists[0];
   }
 
-  async function saveState() {
+  // writes the current state to this device only (no revision bump, no cloud sync)
+  async function persistLocal() {
     const okIdb = await idbSet(app);
     let okLs = false;
     try { localStorage.setItem(APP_KEY, JSON.stringify(app)); okLs = true; } catch (e) { /* likely quota — fine as long as IndexedDB took it */ }
@@ -128,6 +129,20 @@
       console.warn('Не удалось сохранить состояние ни в IndexedDB, ни в localStorage — вероятно, хранилище браузера недоступно или переполнено.');
     }
     return okIdb || okLs;
+  }
+
+  // every user-made change gets a newer revision number; the cloud sync uses it
+  // to tell which side (this device or the cloud) has the newer data
+  function touch() {
+    app.rev = Math.max(Date.now(), (app.rev || 0) + 1);
+  }
+
+  // called after every user change: bump revision, save locally, queue a cloud sync
+  async function saveState() {
+    touch();
+    const ok = await persistLocal();
+    scheduleSync();
+    return ok;
   }
 
   // ---------- dom refs ----------
@@ -389,16 +404,44 @@
 
   // ---------- file loading ----------
 
-  function loadFiles(fileList, tierId) {
+  async function loadFiles(fileList, tierId) {
     const files = Array.from(fileList).filter(f => f.type.startsWith('image/'));
     if (!files.length) return;
 
-    Promise.all(files.map(readFileAsDataUrl)).then(results => {
-      results.forEach((dataUrl, idx) => {
-        state.images.push({ id: genId(), dataUrl, name: files[idx].name, tierId: tierId || null });
-      });
-      saveState();
-      render();
+    // one at a time: decoding several 12-megapixel photos in parallel can run a phone out of memory
+    for (const file of files) {
+      try {
+        const small = await downscaleToBlob(file, 1200, 0.88);
+        const dataUrl = await readFileAsDataUrl(small);
+        state.images.push({ id: genId(), dataUrl, name: file.name, tierId: tierId || null });
+      } catch (e) {
+        console.warn('Не удалось добавить файл', file.name, e);
+      }
+    }
+    saveState();
+    render();
+  }
+
+  // shrinks big photos (max side 1200px, WebP) so they upload fast and fit the
+  // free storage quota; small images are left untouched
+  function downscaleToBlob(blob, maxDim, quality) {
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+        if (scale === 1 && blob.size <= 500 * 1024) { resolve(blob); return; }
+        const w = Math.max(1, Math.round(img.naturalWidth * scale));
+        const h = Math.max(1, Math.round(img.naturalHeight * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+        canvas.toBlob(b => resolve(b && (b.size < blob.size || scale < 1) ? b : blob), 'image/webp', quality);
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); resolve(blob); };
+      img.src = url;
     });
   }
 
@@ -529,8 +572,8 @@
     node.style.pointerEvents = 'none';
     document.body.appendChild(node);
 
-    requestAnimationFrame(() => {
-      html2canvas(node, { backgroundColor: '#15161A', scale: 2, windowWidth: 1400 }).then(canvas => {
+    waitForImages(node).then(() => {
+      html2canvas(node, { backgroundColor: '#15161A', scale: 2, windowWidth: 1400, useCORS: true }).then(canvas => {
         const link = document.createElement('a');
         link.download = (state.name || 'tier-list').replace(/[\\/:*?"<>|]/g, '_') + '.png';
         link.href = canvas.toDataURL('image/png');
@@ -545,6 +588,13 @@
       });
     });
   });
+
+  // photos stored in the cloud load over the network, so wait for them before taking the picture
+  function waitForImages(root) {
+    const pending = Array.from(root.querySelectorAll('img')).map(im =>
+      im.complete ? null : new Promise(r => { im.onload = im.onerror = r; }));
+    return Promise.race([Promise.all(pending), new Promise(r => setTimeout(r, 20000))]);
+  }
 
   // builds a clean, share-ready version of the tier list: title + date,
   // tiers always fully expanded (ignores collapsed state), only the color
@@ -615,6 +665,7 @@
       } else {
         imgs.forEach(img => {
           const el = document.createElement('img');
+          if (!isLocalData(img.dataUrl)) el.crossOrigin = 'anonymous';
           el.src = img.dataUrl;
           el.className = 'export-card';
           el.style.width = size + 'px';
@@ -833,15 +884,252 @@
     if (e.key === 'Escape') closeListsPanel();
   });
 
+  // ---------- cloud sync (Supabase) ----------
+  // Photos go to Supabase Storage (public bucket), the tier lists themselves
+  // (names, tiers, photo links, order) go into one row of the tier_state table.
+  // Row-level security makes that row readable/writable only by its owner.
+
+  const SUPABASE_URL = 'https://wnsdpkyghzubsfkjpfbn.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_qtK-wYFvYe_zMZIHpgftvw_2ySvaJbh'; // publishable key: safe to be public
+  const BUCKET = 'images';
+
+  let sb = null;          // supabase client, stays null if the library couldn't be loaded
+  let session = null;
+  let syncTimer = null;
+  let syncChain = Promise.resolve();
+  let uploadFailures = 0;
+
+  const syncChipEl = document.getElementById('sync-status');
+  const logoutBtn = document.getElementById('logout-btn');
+  const authOverlay = document.getElementById('auth-overlay');
+  const authForm = document.getElementById('auth-form');
+  const authEmail = document.getElementById('auth-email');
+  const authPassword = document.getElementById('auth-password');
+  const authError = document.getElementById('auth-error');
+  const authSubmit = document.getElementById('auth-submit');
+  const authSkip = document.getElementById('auth-skip');
+
+  function isLocalData(u) { return typeof u === 'string' && u.startsWith('data:'); }
+
+  function isMeaningful(a) {
+    return !!a.wallpaper || a.lists.length > 1 || a.lists.some(l => l.images.length > 0);
+  }
+
+  function hasPendingMedia() {
+    return isLocalData(app.wallpaper) || app.lists.some(l => l.images.some(i => isLocalData(i.dataUrl)));
+  }
+
+  function setSyncStatus(text, kind) {
+    syncChipEl.textContent = text;
+    syncChipEl.className = 'sync-chip' + (kind ? ' ' + kind : '');
+  }
+
+  function showAuth() { authOverlay.hidden = false; authEmail.focus(); }
+  function hideAuth() { authOverlay.hidden = true; }
+
+  function updateAuthUi() {
+    logoutBtn.hidden = !session;
+    if (!session) setSyncStatus('☁ Не вошли — нажмите, чтобы войти', 'off');
+  }
+
+  function initCloud() {
+    if (!window.supabase || !window.supabase.createClient) {
+      setSyncStatus('☁ Облако недоступно (нет связи)', 'err');
+      return;
+    }
+    sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    sb.auth.onAuthStateChange((event, s) => { session = s; });
+    sb.auth.getSession().then(({ data }) => {
+      session = data.session;
+      updateAuthUi();
+      if (session) syncNow(); else showAuth();
+    });
+
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) syncNow(); });
+    window.addEventListener('online', () => syncNow());
+  }
+
+  authForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!sb) { authError.textContent = 'Облако недоступно: проверьте интернет и обновите страницу.'; return; }
+    authError.textContent = '';
+    authSubmit.disabled = true;
+    const { data, error } = await sb.auth.signInWithPassword({ email: authEmail.value.trim(), password: authPassword.value });
+    authSubmit.disabled = false;
+    if (error) {
+      authError.textContent = /invalid login/i.test(error.message) ? 'Неверный e-mail или пароль.' : 'Не удалось войти: ' + error.message;
+      return;
+    }
+    session = data.session;
+    authPassword.value = '';
+    hideAuth();
+    updateAuthUi();
+    syncNow();
+  });
+
+  authSkip.addEventListener('click', () => { hideAuth(); updateAuthUi(); });
+
+  syncChipEl.addEventListener('click', () => {
+    if (!session) { if (sb) showAuth(); } else syncNow();
+  });
+
+  logoutBtn.addEventListener('click', async () => {
+    if (!sb) return;
+    await sb.auth.signOut();
+    session = null;
+    updateAuthUi();
+  });
+
+  function scheduleSync(delay) {
+    if (!sb || !session) return;
+    clearTimeout(syncTimer);
+    setSyncStatus('☁ Сохраняю…', 'busy');
+    syncTimer = setTimeout(syncNow, delay || 1500);
+  }
+
+  function syncNow() {
+    clearTimeout(syncTimer);
+    syncChain = syncChain.then(doSync).catch(err => {
+      console.error('Синхронизация не удалась:', err);
+      setSyncStatus('☁ Нет связи — повторю позже', 'err');
+    });
+    return syncChain;
+  }
+
+  async function doSync() {
+    if (!sb || !session) return;
+    setSyncStatus('☁ Синхронизация…', 'busy');
+    const uid = session.user.id;
+
+    const { data: rows, error } = await sb.from('tier_state').select('data').eq('user_id', uid).limit(1);
+    if (error) throw error;
+    const row = rows && rows[0];
+    const cloud = row && row.data && Array.isArray(row.data.lists) && row.data.lists.length ? row.data : null;
+
+    const cloudRev = cloud ? (cloud.rev || 0) : 0;
+    const synced = app.syncedRev || 0;
+    const dirty = (app.rev || 0) > synced;
+
+    // someone (another device) saved something newer than what we last saw
+    if (cloud && cloudRev > synced) {
+      const keepLocal = dirty && !confirm(
+        'В облаке есть более новая версия тир-листов, а на этом устройстве есть несохранённые изменения.\n\n' +
+        'ОК — загрузить версию из облака (локальные изменения будут потеряны).\n' +
+        'Отмена — оставить версию с этого устройства (облако будет перезаписано).');
+      if (!keepLocal) await adoptCloud(cloud);
+    }
+
+    const needsPush = (app.rev || 0) > (app.syncedRev || 0) || hasPendingMedia() || (!cloud && isMeaningful(app));
+    if (needsPush) await pushLocal(uid);
+
+    if (uploadFailures > 0) setSyncStatus('☁ Не загружено фото: ' + uploadFailures, 'err');
+    else setSyncStatus('☁ Синхронизировано ✓', 'ok');
+  }
+
+  // replace this device's data with the cloud version
+  async function adoptCloud(cloud) {
+    const merged = JSON.parse(JSON.stringify(cloud));
+
+    // keep photos that exist only on this device (not uploaded yet)
+    let reattached = false;
+    app.lists.forEach(l => {
+      const target = merged.lists.find(x => x.id === l.id);
+      if (!target) return;
+      l.images.filter(i => isLocalData(i.dataUrl)).forEach(i => {
+        target.images.push({ ...i, tierId: target.tiers.some(t => t.id === i.tierId) ? i.tierId : null });
+        reattached = true;
+      });
+    });
+    if (isLocalData(app.wallpaper)) { merged.wallpaper = app.wallpaper; reattached = true; }
+
+    if (app.activeId && merged.lists.some(l => l.id === app.activeId)) merged.activeId = app.activeId;
+    merged.syncedRev = cloud.rev || 0;
+
+    app = merged;
+    state = getActiveList();
+    if (reattached) touch();
+    await persistLocal();
+    applyWallpaper(app.wallpaper || null);
+    render();
+  }
+
+  async function pushLocal(uid) {
+    await uploadPendingMedia(uid);
+    if (!app.rev) touch();
+
+    const payload = JSON.parse(JSON.stringify(app));
+    delete payload.syncedRev;
+    // anything not uploaded yet stays on this device only
+    payload.lists.forEach(l => { l.images = l.images.filter(i => !isLocalData(i.dataUrl)); });
+    if (isLocalData(payload.wallpaper)) payload.wallpaper = null;
+
+    const { error } = await sb.from('tier_state').upsert({ user_id: uid, data: payload, updated_at: new Date().toISOString() });
+    if (error) throw error;
+
+    app.syncedRev = payload.rev;
+    await persistLocal();
+  }
+
+  async function uploadPendingMedia(uid) {
+    uploadFailures = 0;
+    const pending = [];
+    app.lists.forEach(l => l.images.forEach(i => { if (isLocalData(i.dataUrl)) pending.push(i); }));
+    const wallpaperPending = isLocalData(app.wallpaper);
+    const total = pending.length + (wallpaperPending ? 1 : 0);
+    if (!total) return;
+
+    let done = 0;
+    for (const img of pending) {
+      setSyncStatus('☁ Загружаю фото ' + (++done) + '/' + total + '…', 'busy');
+      try {
+        img.dataUrl = await uploadDataUrl(uid, img.dataUrl, 1200);
+        touch();
+        await persistLocal(); // remember progress even if the page is closed mid-way
+      } catch (e) {
+        console.warn('Не удалось загрузить фото:', e);
+        uploadFailures++;
+      }
+    }
+    if (wallpaperPending) {
+      setSyncStatus('☁ Загружаю обои…', 'busy');
+      try {
+        app.wallpaper = await uploadDataUrl(uid, app.wallpaper, 1920);
+        touch();
+        await persistLocal();
+        applyWallpaper(app.wallpaper);
+      } catch (e) {
+        console.warn('Не удалось загрузить обои:', e);
+        uploadFailures++;
+      }
+    }
+  }
+
+  async function uploadDataUrl(uid, dataUrl, maxDim) {
+    let blob = await (await fetch(dataUrl)).blob();
+    blob = await downscaleToBlob(blob, maxDim, 0.88);
+    const ext = blob.type === 'image/webp' ? 'webp' : blob.type === 'image/jpeg' ? 'jpg' : 'png';
+    const path = uid + '/' + genId() + '.' + ext;
+    const { error } = await sb.storage.from(BUCKET).upload(path, blob, {
+      contentType: blob.type || 'image/png',
+      cacheControl: '31536000',
+      upsert: false,
+    });
+    if (error) throw error;
+    return sb.storage.from(BUCKET).getPublicUrl(path).data.publicUrl;
+  }
+
   // ---------- init ----------
 
   (async function init() {
     app = await loadApp();
     state = getActiveList();
-    // make sure whatever we just loaded (possibly from the old
-    // localStorage-only version) is durably written into IndexedDB too
-    await saveState();
+    // data from before cloud sync existed: mark it as "changed on this device"
+    // so it gets uploaded on the first login instead of being overwritten
+    if (typeof app.rev !== 'number') app.rev = isMeaningful(app) ? Date.now() : 0;
+    if (typeof app.syncedRev !== 'number') app.syncedRev = 0;
+    await persistLocal(); // (not saveState: that would count as a user change)
     applyWallpaper(app.wallpaper || null);
     render();
+    initCloud();
   })();
 })();
