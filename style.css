@@ -759,6 +759,18 @@ body.has-wallpaper::before{
 }
 .auth-card .btn{ justify-content:center; }
 
+.export-opt{
+  justify-content:space-between;
+  padding:13px 14px;
+  font-size:15px;
+}
+.export-opt span{
+  color:var(--muted);
+  font-weight:400;
+  font-size:12px;
+}
+.export-opt.last{ border-color:var(--accent); }
+
 /* ---------- touch dragging ---------- */
 
 .card{

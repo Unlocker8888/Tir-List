@@ -81,6 +81,17 @@
   </form>
 </div>
 
+<div class="auth-overlay" id="export-overlay" hidden>
+  <div class="auth-card" role="dialog" aria-labelledby="export-title">
+    <h2 id="export-title">Сохранить фото</h2>
+    <p>Сколько фото поместить в одну строку?</p>
+    <button class="btn export-opt" type="button" data-cols="7"><b>7 в ряд</b><span>крупные фото</span></button>
+    <button class="btn export-opt" type="button" data-cols="10"><b>10 в ряд</b><span>средние</span></button>
+    <button class="btn export-opt" type="button" data-cols="12"><b>12 в ряд</b><span>мелкие, влезает больше</span></button>
+    <button id="export-cancel" class="btn btn-ghost" type="button">Отмена</button>
+  </div>
+</div>
+
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script src="script.js"></script>

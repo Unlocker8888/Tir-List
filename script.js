@@ -287,6 +287,7 @@
     removeBtn.textContent = '✕';
     removeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (!confirm('Удалить это фото?\n\nЭто действие нельзя отменить.')) return;
       state.images = state.images.filter(i => i.id !== img.id);
       saveState();
       render();
@@ -558,13 +559,44 @@
     render();
   });
 
-  document.getElementById('export-btn').addEventListener('click', () => {
+  // "Сохранить фото": first ask how many photos should fit in one row
+  const exportOverlay = document.getElementById('export-overlay');
+  const EXPORT_COLS_KEY = 'tierlist_export_cols';
+
+  function lastExportCols() {
+    try {
+      const v = parseInt(localStorage.getItem(EXPORT_COLS_KEY), 10);
+      return [7, 10, 12].includes(v) ? v : 7;
+    } catch (e) { return 7; }
+  }
+
+  function openExportChooser() {
+    const last = lastExportCols();
+    exportOverlay.querySelectorAll('.export-opt').forEach(b => b.classList.toggle('last', Number(b.dataset.cols) === last));
+    exportOverlay.hidden = false;
+  }
+  function closeExportChooser() { exportOverlay.hidden = true; }
+
+  document.getElementById('export-btn').addEventListener('click', openExportChooser);
+  document.getElementById('export-cancel').addEventListener('click', closeExportChooser);
+  exportOverlay.addEventListener('click', (e) => { if (e.target === exportOverlay) closeExportChooser(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeExportChooser(); });
+  exportOverlay.querySelectorAll('.export-opt').forEach(b => {
+    b.addEventListener('click', () => {
+      const cols = Number(b.dataset.cols);
+      try { localStorage.setItem(EXPORT_COLS_KEY, String(cols)); } catch (e) { /* not critical */ }
+      closeExportChooser();
+      runExport(cols);
+    });
+  });
+
+  function runExport(cols) {
     const btn = document.getElementById('export-btn');
     const original = btn.textContent;
     btn.textContent = 'Сохраняю…';
     btn.disabled = true;
 
-    const node = buildExportCard(state);
+    const node = buildExportCard(state, cols);
     // rendered off-screen (not display:none — html2canvas needs real layout)
     // but tucked behind everything else so nothing flashes on screen
     node.style.position = 'fixed';
@@ -575,21 +607,26 @@
     document.body.appendChild(node);
 
     waitForImages(node).then(() => {
-      html2canvas(node, { backgroundColor: '#15161A', scale: 2, windowWidth: 1400, useCORS: true }).then(canvas => {
+      // denser rows have smaller photos, so render at a higher resolution —
+      // but cap the total pixel count so phones don't run out of canvas memory
+      const desired = cols >= 10 ? 3 : 2;
+      const area = node.offsetWidth * node.offsetHeight;
+      const scale = Math.max(1, Math.min(desired, Math.sqrt(14e6 / area)));
+      return html2canvas(node, { backgroundColor: '#15161A', scale, windowWidth: 1400, useCORS: true }).then(canvas => {
         const link = document.createElement('a');
         link.download = (state.name || 'tier-list').replace(/[\\/:*?"<>|]/g, '_') + '.png';
         link.href = canvas.toDataURL('image/png');
         link.click();
-      }).catch(err => {
-        console.error(err);
-        alert('Не удалось сохранить изображение.');
-      }).finally(() => {
-        document.body.removeChild(node);
-        btn.textContent = original;
-        btn.disabled = false;
       });
+    }).catch(err => {
+      console.error(err);
+      alert('Не удалось сохранить изображение.');
+    }).finally(() => {
+      document.body.removeChild(node);
+      btn.textContent = original;
+      btn.disabled = false;
     });
-  });
+  }
 
   // photos stored in the cloud load over the network, so wait for them before taking the picture
   function waitForImages(root) {
@@ -603,18 +640,11 @@
   // badge and photos — no edit inputs, remove buttons or drag handles.
   // The unsorted pool is left out on purpose, this is a snapshot of the
   // finished ranking.
-  function buildExportCard(list) {
+  function buildExportCard(list, cols) {
     // fixed geometry (must match the .export-* CSS)
     const GRID_WIDTH = 1080;  // usable width for photos: root inner width - label block - paddings
     const GAP = 2;
-    const MIN_COLS = 4;
-    const MAX_COLS = 7;
-
-    // pick the number of columns so the fullest tier fits on one line when
-    // possible (bigger photos for small lists), but never more than MAX_COLS
-    const counts = list.tiers.map(t => list.images.filter(i => i.tierId === t.id).length);
-    const maxCount = Math.max(0, ...counts);
-    const cols = Math.min(MAX_COLS, Math.max(MIN_COLS, maxCount));
+    cols = cols || 7;         // exactly this many photos per row
     const size = Math.floor((GRID_WIDTH - GAP * (cols - 1)) / cols);
 
     const root = document.createElement('div');
@@ -646,6 +676,7 @@
     list.tiers.forEach(tier => {
       const row = document.createElement('div');
       row.className = 'export-tier-row';
+      row.style.minHeight = Math.max(size + 4, 92) + 'px'; // one row of photos, but tall enough for the big label letter
 
       const badge = document.createElement('div');
       badge.className = 'export-tier-badge';
