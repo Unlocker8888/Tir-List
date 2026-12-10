@@ -607,12 +607,11 @@
     document.body.appendChild(node);
 
     waitForImages(node).then(() => {
-      // denser rows have smaller photos, so render at a higher resolution —
-      // but cap the total pixel count so phones don't run out of canvas memory
-      const desired = cols >= 10 ? 3 : 2;
-      const area = node.offsetWidth * node.offsetHeight;
-      const scale = Math.max(1, Math.min(desired, Math.sqrt(14e6 / area)));
-      return html2canvas(node, { backgroundColor: '#15161A', scale, windowWidth: 1400, useCORS: true }).then(canvas => {
+      // render at 2x for sharpness, but cap the total pixel count / width so
+      // phones don't run out of canvas memory on big lists
+      const w = node.offsetWidth, h = node.offsetHeight;
+      const scale = Math.max(1, Math.min(2, Math.sqrt(14e6 / (w * h)), 8192 / w));
+      return html2canvas(node, { backgroundColor: '#15161A', scale, windowWidth: Math.max(1400, w + 100), useCORS: true }).then(canvas => {
         const link = document.createElement('a');
         link.download = (state.name || 'tier-list').replace(/[\\/:*?"<>|]/g, '_') + '.png';
         link.href = canvas.toDataURL('image/png');
@@ -642,13 +641,14 @@
   // finished ranking.
   function buildExportCard(list, cols) {
     // fixed geometry (must match the .export-* CSS)
-    const GRID_WIDTH = 1080;  // usable width for photos: root inner width - label block - paddings
     const GAP = 2;
-    cols = cols || 7;         // exactly this many photos per row
-    const size = Math.floor((GRID_WIDTH - GAP * (cols - 1)) / cols);
+    const size = 152;         // photo size is the same for every option...
+    cols = cols || 7;         // ...exactly this many photos per row, so more per row = a wider picture
+    const rootWidth = 1280 + (cols - 7) * (size + GAP); // 1280px is the width that fits 7 photos
 
     const root = document.createElement('div');
     root.className = 'export-root';
+    root.style.width = rootWidth + 'px';
 
     const header = document.createElement('div');
     header.className = 'export-header';
